@@ -1,0 +1,50 @@
+name: Create .env file
+description: Generates a .env file from repository secrets. Works on both Windows and Linux runners.
+
+inputs:
+  secrets-json:
+    description: Output of toJSON(secrets). Composite actions cannot access the secrets context directly.
+    required: true
+  extra-keys:
+    description: Additional secret names to include, separated by spaces.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Write .env
+      shell: bash # Git Bash is available on Windows runners, so the same script works everywhere
+      env:
+        SECRETS_JSON: ${{ inputs.secrets-json }}
+        EXTRA_KEYS: ${{ inputs.extra-keys }}
+      run: |
+        # List of secret names to write into .env
+        KEYS="DATABASE_URL ENCRYPTION_KEY APP_NAME POWERED_BY_COMPANY_NAME SITE_URL
+        PRIVACY_POLICY_URL LOGO_ENABLED ENABLE_PRINTER SHARE_URL DISABLE_ACCOUNT
+        VERTICAL_UI RESTORE_ID USE_NEW_HELP_CARD ENABLE_UPDATE_CHECK UPDATE_URL
+        DOWNLOAD_URL ENABLE_LICENSING LICENSING_CONNECTION_TIME BUY_LICENSE_URL
+        ENABLE_FREE_TRIAL TRIAL_CHECK_URL TRIAL_DURATION ENABLE_GOOGLE_PLAY_PURCHASES
+        GOOGLE_PLAY_PURCHASE_IDS BASIC_AUTH_USERNAME BASIC_AUTH_PASSWORD
+        API_LICENSE API_LICENSE_ACTIVATE API_LICENSE_VALIDATE $EXTRA_KEYS"
+
+        # Start with an empty .env file
+        : > .env
+
+        # Read each value from the secrets JSON as data (no shell interpolation of secret contents)
+        for k in $KEYS; do
+          v=$(jq -r --arg k "$k" '.[$k] // ""' <<< "$SECRETS_JSON")
+          printf '%s="%s"\n' "$k" "$v" >> .env
+        done
+
+        # Resolve the certificate path for the current OS
+        # Windows: D:/a/_temp/cert.pfx  |  Linux: /home/runner/work/_temp/cert.pfx
+        if command -v cygpath >/dev/null 2>&1; then
+          CERT=$(cygpath -m "$RUNNER_TEMP/cert.pfx")
+        else
+          CERT="$RUNNER_TEMP/cert.pfx"
+        fi
+
+        # Code-signing settings
+        printf 'SIGN_EXE_PFX_LOCATION="%s"\n' "$CERT" >> .env
+        printf 'SIGN_EXE_PFX_PASSWORD="%s"\n' "$(jq -r '.SIGNING_CERT_PASSWORD // ""' <<< "$SECRETS_JSON")" >> .env

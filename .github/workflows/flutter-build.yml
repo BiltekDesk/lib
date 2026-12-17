@@ -1,0 +1,714 @@
+name: Flutter Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - '1.*'
+      - 'origin'
+      - 'test'
+      - 'bridge'
+      - 'windows'
+      - 'linux'
+      - 'android'
+      - 'sbom'
+
+env:
+  FLUTTER_VERSION: "3.44.9"
+  PYTHON_VERSION: "3.10.11"
+  FRB_VERSION: "1.80.1"
+  FFIGEN_VERSION: "5.0.1"
+  CARGO_NDK_VERSION: "3.5.4"
+  VCPKG_COMMIT: "120deac3062162151622ca4860575a33844ba10b"
+  UPLOAD_SFTP: "true"
+  UPLOAD_ARTIFACT: "false"
+
+permissions:
+  contents: read
+
+jobs:
+  generate-sbom:
+    runs-on: ubuntu-24.04
+    if: github.ref != 'refs/tags/bridge' && github.ref != 'refs/tags/windows' && github.ref != 'refs/tags/linux' && github.ref != 'refs/tags/android' && github.ref != 'refs/tags/test'
+    steps:
+      - name: Configure git for BiltekDesk private repos
+        shell: bash
+        env:
+          PAT: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:${PAT}@github.com/BiltekDesk/".insteadOf "https://github.com/BiltekDesk/"
+      
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          persist-credentials: false
+      
+      - name: Checkout submodules
+        shell: bash
+        run: git submodule update --init --recursive
+
+      - name: Install Syft
+        uses: anchore/sbom-action/download-syft@v0
+
+      - name: Generate SBOM
+        run: |
+          syft dir:. \
+            -o cyclonedx-json=biltekdesk.sbom.json
+
+      - name: Upload SBOM artifact
+        if: env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: biltekdesk-sbom
+          path: |
+            ./biltekdesk.sbom.json
+          if-no-files-found: error
+      
+      - name: Upload SBOM SFTP
+        if: env.UPLOAD_SFTP == 'true'
+        uses: ./.github/actions/sftp-upload
+        with:
+          files: |
+            ./biltekdesk.sbom.json
+          remote-dir: ${{ secrets.SFTP_UPLOAD_DIR }}/sbom
+          host: ${{ secrets.SFTP_HOST }}
+          port: ${{ secrets.SFTP_PORT }}
+          user: ${{ secrets.SFTP_USER }}
+          password: ${{ secrets.SFTP_PASSWORD }}
+          host-key-sha256: ${{ secrets.SFTP_HOST_KEY_SHA256 }}
+  sftp-test:
+    if: github.ref == 'refs/tags/test'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Configure git for BiltekDesk private repos
+        shell: pwsh
+        env:
+          PAT: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:$($env:PAT)@github.com/BiltekDesk/".insteadOf "https://github.com/BiltekDesk/"
+      
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          persist-credentials: false
+      
+      - name: Checkout submodules
+        shell: pwsh
+        run: git submodule update --init --recursive
+
+      - name: Create .env file
+        uses: ./.github/actions/create-env
+        with:
+          secrets-json: ${{ toJSON(secrets) }}
+      
+      - name: Upload Test SFTP
+        uses: ./.github/actions/sftp-upload
+        with:
+          files: |
+            ./build.rs
+            ./src/client/tests/audio_playback_recovery_tests.rs
+          remote-dir: ${{ secrets.SFTP_UPLOAD_DIR }}/test/${{ runner.os }}
+          host: ${{ secrets.SFTP_HOST }}
+          port: ${{ secrets.SFTP_PORT }}
+          user: ${{ secrets.SFTP_USER }}
+          password: ${{ secrets.SFTP_PASSWORD }}
+          host-key-sha256: ${{ secrets.SFTP_HOST_KEY_SHA256 }}
+
+  build-windows:
+    runs-on: windows-latest
+    if: github.ref != 'refs/tags/sbom' && github.ref != 'refs/tags/linux' && github.ref != 'refs/tags/android' && github.ref != 'refs/tags/test'
+    steps:
+      - name: Configure git for BiltekDesk private repos
+        shell: pwsh
+        env:
+          PAT: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:$($env:PAT)@github.com/BiltekDesk/".insteadOf "https://github.com/BiltekDesk/"
+      
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          persist-credentials: false
+      
+      - name: Checkout submodules
+        shell: pwsh
+        run: git submodule update --init --recursive
+
+      - name: Create .env file
+        uses: ./.github/actions/create-env
+        with:
+          secrets-json: ${{ toJSON(secrets) }}
+
+      # vcpkg binary cache: restore previously built packages
+      - name: Restore vcpkg binary cache
+        if: github.ref != 'refs/tags/bridge'
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\vcpkg-archives
+          key: vcpkg-windows-${{ env.VCPKG_COMMIT }}-${{ github.run_id }}
+          restore-keys: |
+            vcpkg-windows-${{ env.VCPKG_COMMIT }}-
+
+      - name: Setup vcpkg
+        if: github.ref != 'refs/tags/bridge'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force C:\vcpkg-archives | Out-Null
+          "VCPKG_DEFAULT_BINARY_CACHE=C:\vcpkg-archives" >> $env:GITHUB_ENV
+          git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
+          pushd C:\vcpkg
+          git checkout $env:VCPKG_COMMIT
+          .\bootstrap-vcpkg.bat
+          "VCPKG_ROOT=C:\vcpkg" >> $env:GITHUB_ENV
+          popd
+
+      - name: Install vcpkg dependencies
+        if: github.ref != 'refs/tags/bridge'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_ROOT\vcpkg.exe" install `
+            --classic `
+            aom:x64-windows aom:x64-windows-static `
+            cpu-features:x64-windows cpu-features:x64-windows-static `
+            libjpeg-turbo:x64-windows libjpeg-turbo:x64-windows-static `
+            opus:x64-windows opus:x64-windows-static `
+            libvpx:x64-windows libvpx:x64-windows-static `
+            libyuv:x64-windows libyuv:x64-windows-static `
+            mfx-dispatch:x64-windows mfx-dispatch:x64-windows-static `
+            ffmpeg:x64-windows ffmpeg:x64-windows-static
+
+      # Save right after the install so the cache is kept even if a later step fails
+      - name: Save vcpkg binary cache
+        if: github.ref != 'refs/tags/bridge' && always()
+        uses: actions/cache/save@v4
+        with:
+          path: C:\vcpkg-archives
+          key: vcpkg-windows-${{ env.VCPKG_COMMIT }}-${{ github.run_id }}
+
+      - name: Install Visual Studio components
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Ensure required VS workloads/components
+        shell: pwsh
+        run: |
+          $vsInstallerPath = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+          & $vsInstallerPath modify --installPath "C:\Program Files\Microsoft Visual Studio\2022\Enterprise" `
+            --add Microsoft.VisualStudio.Workload.NativeDesktop `
+            --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            --add Microsoft.VisualStudio.Component.Windows10SDK `
+            --add Microsoft.VisualStudio.Component.Windows11SDK.22000 `
+            --add Microsoft.VisualStudio.Component.VC.CMake.Project `
+            --quiet --norestart
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: false
+
+      - name: Install unzip
+        run: choco install unzip -y
+        shell: pwsh
+
+      - name: Cache flutter_rust_bridge_codegen binary
+        id: frb-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/flutter_rust_bridge_codegen.exe
+          key: frb-codegen-${{ env.FRB_VERSION }}-windows
+
+      - name: Install flutter_rust_bridge_codegen
+        if: steps.frb-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: cargo install flutter_rust_bridge_codegen --version ${{ env.FRB_VERSION }}
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Flutter pub get
+        shell: pwsh
+        run: |
+          pushd flutter
+          flutter pub get
+          popd
+
+      - name: Activate ffigen
+        shell: pwsh
+        run: dart pub global activate ffigen ${{ env.FFIGEN_VERSION }}
+
+      - name: Generate bridge code
+        shell: pwsh
+        run: flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart
+
+      - name: Upload Bridge artifacts
+        if: env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: biltekdesk-bridge-gen
+          path: |
+            ./src/bridge_generated.io.rs
+            ./src/bridge_generated.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+          if-no-files-found: warn
+
+      - name: Upload Bridge SFTP
+        if: env.UPLOAD_SFTP == 'true'
+        uses: ./.github/actions/sftp-upload
+        with:
+          files: |
+            ./src/bridge_generated.io.rs
+            ./src/bridge_generated.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+          remote-dir: ${{ secrets.SFTP_UPLOAD_DIR }}/bridge
+          host: ${{ secrets.SFTP_HOST }}
+          port: ${{ secrets.SFTP_PORT }}
+          user: ${{ secrets.SFTP_USER }}
+          password: ${{ secrets.SFTP_PASSWORD }}
+          host-key-sha256: ${{ secrets.SFTP_HOST_KEY_SHA256 }}
+
+      - name: Decode signing certificate
+        if: github.ref != 'refs/tags/bridge'
+        shell: pwsh
+        env:
+          SIGNING_CERT_BASE64: ${{ secrets.SIGNING_CERT_BASE64 }}
+        run: |
+          $bytes = [Convert]::FromBase64String($env:SIGNING_CERT_BASE64)
+          [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\cert.pfx", $bytes)
+
+      - name: Download additional build files
+        if: github.ref != 'refs/tags/bridge'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+        run: gh release download 1.5.0 --repo BiltekDesk/biltekdesk --pattern "additional-build-files.zip" --output additional-build-files.zip
+      
+      - name: Extract additional build files
+        if: github.ref != 'refs/tags/bridge'
+        shell: pwsh
+        run: Expand-Archive -Path additional-build-files.zip -DestinationPath "additional-build-files" -Force
+
+      - name: Add signtool to PATH
+        if: github.ref != 'refs/tags/bridge'
+        shell: pwsh
+        run: |
+          $signtool = Get-ChildItem `
+            "C:\Program Files (x86)\Windows Kits" `
+            -Recurse `
+            -Filter signtool.exe |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1
+
+          if (-not $signtool) {
+            throw "signtool.exe not found"
+          }
+
+          Write-Host "Using: $($signtool.FullName)"
+
+          $signtool.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Setup Python
+        if: github.ref != 'refs/tags/bridge'
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Verify Python version
+        if: github.ref != 'refs/tags/bridge'
+        run: python --version
+
+      - name: Install Python dependencies
+        if: github.ref != 'refs/tags/bridge'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Python msi script
+        if: github.ref != 'refs/tags/bridge'
+        shell: pwsh
+        run: python build.py --flutter --msi --workflow
+
+      - name: Run Python portable script
+        if: github.ref != 'refs/tags/bridge'
+        shell: pwsh
+        run: python build.py --flutter --portable --workflow
+
+      - name: Remove signing certificate
+        if: github.ref != 'refs/tags/bridge' && always()
+        shell: pwsh
+        run: Remove-Item "$env:RUNNER_TEMP\cert.pfx" -ErrorAction SilentlyContinue
+
+      - name: Create NoInstaller zip
+        if: github.ref != 'refs/tags/bridge'
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path flutter\build\windows\x64\runner\Release\* `
+            -DestinationPath BiltekDesk-NoInstaller.zip `
+            -Force
+
+      - name: Create portable zip
+        if: github.ref != 'refs/tags/bridge'
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path biltekdesk.exe `
+            -DestinationPath BiltekDesk.zip `
+            -Force
+
+      - name: Upload Windows artifacts
+        if: github.ref != 'refs/tags/bridge' && env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: biltekdesk-windows
+          path: |
+            ./biltekdesk.exe
+            ./biltekdesk-*.msi
+            ./BiltekDesk.zip
+            ./BiltekDesk-NoInstaller.zip
+          if-no-files-found: error
+      
+      - name: Upload Windows SFTP
+        if: github.ref != 'refs/tags/bridge' && env.UPLOAD_SFTP == 'true'
+        uses: ./.github/actions/sftp-upload
+        with:
+          files: |
+            ./biltekdesk.exe
+            ./biltekdesk-*.msi
+            ./BiltekDesk.zip
+            ./BiltekDesk-NoInstaller.zip
+          remote-dir: ${{ secrets.SFTP_UPLOAD_DIR }}/windows
+          host: ${{ secrets.SFTP_HOST }}
+          port: ${{ secrets.SFTP_PORT }}
+          user: ${{ secrets.SFTP_USER }}
+          password: ${{ secrets.SFTP_PASSWORD }}
+          host-key-sha256: ${{ secrets.SFTP_HOST_KEY_SHA256 }}
+
+  build-linux:
+    runs-on: ubuntu-24.04
+    if: github.ref != 'refs/tags/sbom' && github.ref != 'refs/tags/bridge' && github.ref != 'refs/tags/windows' && github.ref != 'refs/tags/android' && github.ref != 'refs/tags/test'
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Configure git for BiltekDesk private repos
+        shell: bash
+        env:
+          PAT: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:${PAT}@github.com/BiltekDesk/".insteadOf "https://github.com/BiltekDesk/"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          persist-credentials: false
+      
+      - name: Checkout submodules
+        shell: bash
+        run: git submodule update --init --recursive
+
+      - name: Setup Linux build environment
+        uses: ./.github/actions/setup-linux-build
+        with:
+          pat: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          secrets-json: ${{ toJSON(secrets) }}
+          cache-name: linux
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          frb-version: ${{ env.FRB_VERSION }}
+          ffigen-version: ${{ env.FFIGEN_VERSION }}
+          install-vcpkg: "true"
+          vcpkg-commit: ${{ env.VCPKG_COMMIT }}
+
+      - name: Run Python deb script
+        run: python3 build.py --flutter --workflow
+
+      # Save right after the first build so the cache is kept even if a later step fails
+      - name: Save vcpkg binary cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.vcpkg-archives
+          key: vcpkg-${{ runner.os }}-linux-${{ github.run_id }}
+
+      - name: Cleanup vcpkg
+        run: |
+          rm -rf ./vcpkg/buildtrees
+          rm -rf ./vcpkg/downloads
+          rm -rf ./vcpkg/packages
+          rm -rf ./vcpkg/installed
+
+      - name: Cleanup cargo
+        run: cargo clean
+
+      - name: Run Python flatpak script
+        run: python build.py --flatpak --workflow
+
+      - name: Run Python appimage script
+        run: python3 build.py --appimage --workflow
+
+      - name: Upload Linux artifact
+        if: env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: biltekdesk-linux
+          path: |
+            ./biltekdesk.deb
+            ./biltekdesk.flatpak
+            ./biltekdesk-aarch64.AppImage
+            ./biltekdesk-x86_64.AppImage
+          if-no-files-found: error
+
+      - name: Upload Linux SFTP
+        if: env.UPLOAD_SFTP == 'true'
+        uses: ./.github/actions/sftp-upload
+        with:
+          files: |
+            ./biltekdesk.deb
+            ./biltekdesk.flatpak
+            ./biltekdesk-aarch64.AppImage
+            ./biltekdesk-x86_64.AppImage
+          remote-dir: ${{ secrets.SFTP_UPLOAD_DIR }}/linux
+          host: ${{ secrets.SFTP_HOST }}
+          port: ${{ secrets.SFTP_PORT }}
+          user: ${{ secrets.SFTP_USER }}
+          password: ${{ secrets.SFTP_PASSWORD }}
+          host-key-sha256: ${{ secrets.SFTP_HOST_KEY_SHA256 }}
+
+  build-android:
+    runs-on: ubuntu-24.04
+    if: github.ref != 'refs/tags/sbom' && github.ref != 'refs/tags/bridge' && github.ref != 'refs/tags/windows' && github.ref != 'refs/tags/linux' && github.ref != 'refs/tags/test'
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Configure git for BiltekDesk private repos
+        shell: bash
+        env:
+          PAT: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+        run: |
+          git config --global url."https://x-access-token:${PAT}@github.com/BiltekDesk/".insteadOf "https://github.com/BiltekDesk/"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          persist-credentials: false
+      
+      - name: Checkout submodules
+        shell: bash
+        run: git submodule update --init --recursive
+
+      - name: Setup Linux build environment
+        uses: ./.github/actions/setup-linux-build
+        with:
+          pat: ${{ secrets.PERSONAL_ACCESS_TOKEN }}
+          secrets-json: ${{ toJSON(secrets) }}
+          cache-name: android
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+          frb-version: ${{ env.FRB_VERSION }}
+          ffigen-version: ${{ env.FFIGEN_VERSION }}
+          install-vcpkg: "true"
+          vcpkg-commit: ${{ env.VCPKG_COMMIT }}
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: yes | sdkmanager --licenses || true
+
+      - name: Install Android SDK components
+        shell: bash
+        run: |
+          sdkmanager \
+            "platform-tools" \
+            "cmdline-tools;latest" \
+            "platforms;android-36" \
+            "build-tools;36.1.0" \
+            "cmake;3.22.1" \
+            "ndk;28.2.13676358"
+
+      - name: Cache cargo-ndk
+        id: cargo-ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ runner.os }}-${{ env.CARGO_NDK_VERSION }}
+
+      - name: Install cargo-ndk
+        if: steps.cargo-ndk-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
+
+      - name: Configure Android environment
+        shell: bash
+        run: |
+          echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "$ANDROID_SDK_ROOT/ndk/28.2.13676358" >> "$GITHUB_PATH"
+
+      - name: Decode Android keystore
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/keystore.jks"
+
+      - name: Create key.properties
+        shell: bash
+        env:
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          {
+            printf 'storePassword=%s\n' "$STORE_PASSWORD"
+            printf 'keyPassword=%s\n' "$KEY_PASSWORD"
+            printf 'keyAlias=%s\n' "$KEY_ALIAS"
+            printf 'storeFile=%s\n' "$RUNNER_TEMP/keystore.jks"
+          } > flutter/android/key.properties
+
+      - name: Copy libc++_shared.so
+        shell: bash
+        run: |
+          NDK_LIB="$ANDROID_SDK_ROOT/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib"
+          JNI="flutter/android/app/src/main/jniLibs"
+
+          mkdir -p "$JNI/arm64-v8a" "$JNI/armeabi-v7a" "$JNI/x86_64"
+
+          cp "$NDK_LIB/aarch64-linux-android/libc++_shared.so" "$JNI/arm64-v8a/"
+          cp "$NDK_LIB/arm-linux-androideabi/libc++_shared.so" "$JNI/armeabi-v7a/"
+          cp "$NDK_LIB/x86_64-linux-android/libc++_shared.so" "$JNI/x86_64/"
+
+      - name: Run Python android deps script
+        run: python build.py --flutter --android-deps --workflow
+
+      # Save right after the dependencies are built so the cache survives later failures
+      - name: Save vcpkg binary cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/.vcpkg-archives
+          key: vcpkg-${{ runner.os }}-android-${{ github.run_id }}
+
+      # NOTE: ./vcpkg/installed is intentionally NOT removed here.
+      # The Rust build needs the arm64-android headers and libraries from it.
+      - name: Cleanup vcpkg
+        run: |
+          rm -rf ./vcpkg/buildtrees
+          rm -rf ./vcpkg/downloads
+          rm -rf ./vcpkg/packages
+
+      - name: Cleanup cargo
+        run: cargo clean
+
+      - name: Upload Android Library artifact
+        if: env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: biltekdesk-android-lib
+          path: |
+            ./flutter/android/app/src/main/jniLibs/arm64-v8a/libbd.so
+            ./flutter/android/app/src/main/jniLibs/armeabi-v7a/libbd.so
+            ./flutter/android/app/src/main/jniLibs/x86_64/libbd.so
+          if-no-files-found: error
+
+      - name: Upload Android Library SFTP
+        if: env.UPLOAD_SFTP == 'true'
+        uses: ./.github/actions/sftp-upload
+        with:
+          files: |
+            ./flutter/android/app/src/main/jniLibs/arm64-v8a/libbd.so
+            ./flutter/android/app/src/main/jniLibs/armeabi-v7a/libbd.so
+            ./flutter/android/app/src/main/jniLibs/x86_64/libbd.so
+          remote-dir: ${{ secrets.SFTP_UPLOAD_DIR }}/android-libs
+          host: ${{ secrets.SFTP_HOST }}
+          port: ${{ secrets.SFTP_PORT }}
+          user: ${{ secrets.SFTP_USER }}
+          password: ${{ secrets.SFTP_PASSWORD }}
+          host-key-sha256: ${{ secrets.SFTP_HOST_KEY_SHA256 }}
+
+      - name: Run Python apk script
+        run: python build.py --flutter --apk --workflow
+
+      - name: Run Python apk split per ABI script
+        run: python build.py --flutter --apk --split-per-abi --workflow
+
+      - name: Run Python Google Play bundle script
+        run: python build.py --flutter --apk --bundle --workflow
+
+      - name: Upload Android artifact
+        if: env.UPLOAD_ARTIFACT == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: biltekdesk-android
+          path: |
+            ./biltekdesk-release.apk
+            ./biltekdesk-arm64-v8a-release.apk
+            ./biltekdesk-armeabi-v7a-release.apk
+            ./biltekdesk-x86_64-release.apk
+            ./biltekdesk-release.aab
+          if-no-files-found: error
+
+      - name: Upload Android SFTP
+        if: env.UPLOAD_SFTP == 'true'
+        uses: ./.github/actions/sftp-upload
+        with:
+          files: |
+            ./biltekdesk-release.apk
+            ./biltekdesk-arm64-v8a-release.apk
+            ./biltekdesk-armeabi-v7a-release.apk
+            ./biltekdesk-x86_64-release.apk
+            ./biltekdesk-release.aab
+          remote-dir: ${{ secrets.SFTP_UPLOAD_DIR }}/android
+          host: ${{ secrets.SFTP_HOST }}
+          port: ${{ secrets.SFTP_PORT }}
+          user: ${{ secrets.SFTP_USER }}
+          password: ${{ secrets.SFTP_PASSWORD }}
+          host-key-sha256: ${{ secrets.SFTP_HOST_KEY_SHA256 }}
+
+      - name: Remove keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/keystore.jks"

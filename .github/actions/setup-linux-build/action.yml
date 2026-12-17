@@ -1,0 +1,145 @@
+name: Setup Linux build environment
+description: Shared setup for Linux-based jobs (Linux package build and Android build).
+
+inputs:
+  pat:
+    description: Personal access token for private BiltekDesk repositories.
+    required: true
+  secrets-json:
+    description: Output of toJSON(secrets), forwarded to the create-env action.
+    required: true
+  install-vcpkg:
+    description: Whether to clone and install vcpkg packages. Set to "false" if the build script handles vcpkg itself.
+    required: true
+  vcpkg-commit:
+    description: vcpkg commit hash
+    required: true
+  cache-name:
+    description: Name used in the vcpkg binary cache key (for example "linux" or "android").
+    required: true
+  flutter-version:
+    required: true
+  python-version:
+    required: true
+  frb-version:
+    required: true
+  ffigen-version:
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Configure git for private repos
+      shell: bash
+      env:
+        PAT: ${{ inputs.pat }}
+      run: |
+        git config --global url."https://x-access-token:${PAT}@github.com/BiltekDesk/".insteadOf "https://github.com/BiltekDesk/"
+
+    - name: Install system packages
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y meson ca-certificates g++ gcc git curl wget tree nasm yasm \
+          clang llvm llvm-dev libclang-dev lld cmake ninja-build pkg-config rustfmt \
+          openssl libssl-dev libc6-dev gcc-multilib g++-multilib build-essential \
+          autoconf automake autoconf-archive libtool \
+          libgtk-3-dev libxcb-randr0-dev libxdo-dev libxfixes-dev libxcb-shape0-dev \
+          libxcb-xfixes0-dev libasound2-dev libpulse-dev libayatana-appindicator3-dev \
+          libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libvdpau-dev libva-dev \
+          libopus-dev libdrm-dev libgbm-dev libegl1-mesa-dev libx11-dev libxext-dev libxrandr-dev libxcb1-dev \
+          libpam0g-dev libsecret-1-dev
+
+    # vcpkg binary cache: restore previously built packages.
+    # The key ends with run_id so every run can save a fresh cache,
+    # while restore-keys picks up the newest older one.
+    - name: Restore vcpkg binary cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ github.workspace }}/.vcpkg-archives
+        key: vcpkg-${{ runner.os }}-${{ inputs.cache-name }}-${{ github.run_id }}
+        restore-keys: |
+          vcpkg-${{ runner.os }}-${{ inputs.cache-name }}-
+
+    - name: Configure vcpkg binary cache
+      shell: bash
+      run: |
+        mkdir -p "$GITHUB_WORKSPACE/.vcpkg-archives"
+        echo "VCPKG_DEFAULT_BINARY_CACHE=$GITHUB_WORKSPACE/.vcpkg-archives" >> "$GITHUB_ENV"
+
+    - name: Install vcpkg packages
+      if: inputs.install-vcpkg == 'true'
+      shell: bash
+      run: |
+        git clone https://github.com/microsoft/vcpkg.git
+        pushd vcpkg
+        git checkout ${{ inputs.vcpkg-commit }}
+        popd
+        ./vcpkg/bootstrap-vcpkg.sh
+        ./vcpkg/vcpkg install \
+          aom:x64-linux libjpeg-turbo:x64-linux libvpx:x64-linux libyuv:x64-linux \
+          opus:x64-linux pkgconf:x64-linux vcpkg-cmake vcpkg-cmake-config \
+          vcpkg-cmake-get-vars vcpkg-pkgconfig-get-modules vcpkg-tool-meson --classic
+        # Free disk space (binary archives are kept in .vcpkg-archives)
+        rm -rf ./vcpkg/buildtrees ./vcpkg/downloads ./vcpkg/packages
+
+    - name: Set up Flutter
+      uses: subosito/flutter-action@v2
+      with:
+        flutter-version: ${{ inputs.flutter-version }}
+        cache: true
+
+    - name: Configure environment variables
+      shell: bash
+      run: |
+        echo "VCPKG_ROOT=$GITHUB_WORKSPACE/vcpkg" >> "$GITHUB_ENV"
+        echo "CARGO_SDK=$HOME/.cargo/bin" >> "$GITHUB_ENV"
+        echo "$GITHUB_WORKSPACE/vcpkg" >> "$GITHUB_PATH"
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        echo "$FLUTTER_ROOT/bin" >> "$GITHUB_PATH"
+
+    - name: Create .env file
+      uses: ./.github/actions/create-env
+      with:
+        secrets-json: ${{ inputs.secrets-json }}
+
+    # Cache the Cargo registry and git checkouts (not the target directory,
+    # because the workflow runs "cargo clean" to save disk space).
+    - name: Cache Cargo dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        cache-targets: false
+
+    # Cache the compiled flutter_rust_bridge_codegen binary
+    - name: Cache flutter_rust_bridge_codegen
+      id: frb-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/bin/flutter_rust_bridge_codegen
+        key: frb-codegen-${{ runner.os }}-${{ inputs.frb-version }}-uuid
+
+    - name: Install flutter_rust_bridge_codegen
+      if: steps.frb-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo install flutter_rust_bridge_codegen --version ${{ inputs.frb-version }} --features uuid --locked
+
+    - name: Generate Flutter bridge code
+      shell: bash
+      run: |
+        dart pub global activate ffigen ${{ inputs.ffigen-version }}
+        (cd flutter && flutter pub get)
+        ~/.cargo/bin/flutter_rust_bridge_codegen \
+          --rust-input ./src/flutter_ffi.rs \
+          --dart-output ./flutter/lib/generated_bridge.dart
+
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: pip
+
+    - name: Install Python dependencies
+      shell: bash
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install -r requirements.txt

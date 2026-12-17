@@ -1,0 +1,113 @@
+name: SFTP Upload
+description: Dosya listesini curl ile SFTP (şifreli) yükler
+
+inputs:
+  files:
+    required: true
+  remote-dir:
+    required: true
+  host:
+    required: true
+  port:
+    required: false
+    default: "22"
+  user:
+    required: true
+  password:
+    required: true
+  host-key-sha256:
+    description: Server SHA256 key fingetprint (base64, without SHA256)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Verify files
+      shell: bash
+      env:
+        FILES: ${{ inputs.files }}
+      run: |
+        missing=0
+        while IFS= read -r f; do
+          [ -z "$f" ] && continue
+          [ -f "$f" ] || { echo "::error::$f not found"; missing=1; }
+        done <<< "$FILES"
+        [ "$missing" -eq 0 ]
+
+    - name: Install WinSCP
+      if: runner.os == 'Windows'
+      shell: bash
+      run: choco install winscp -y --no-progress
+
+    - name: Upload with SFTP (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        FILES: ${{ inputs.files }}
+        REMOTE_DIR: ${{ inputs.remote-dir }}
+        HOST: ${{ inputs.host }}
+        PORT: ${{ inputs.port }}
+        SFTP_USER: ${{ inputs.user }}
+        SFTP_PASSWORD: ${{ inputs.password }}
+        HOST_KEY: ${{ inputs.host-key-sha256 }}
+      run: |
+        $winscp = "C:\Program Files (x86)\WinSCP\WinSCP.com"
+        $hk = $env:HOST_KEY.Trim() -replace '^SHA256:', '' -replace '=+$', ''
+        $hostKeyArg = "SHA256:$hk;SHA256:$hk=;$hk"
+        $script = @("option batch abort", "option confirm off",
+          "open sftp://${env:SFTP_USER}:$([uri]::EscapeDataString($env:SFTP_PASSWORD))@${env:HOST}:${env:PORT}/ -hostkey=`"$hostKeyArg`"")
+        $ws = (Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path.TrimEnd('\')
+        $base = $env:REMOTE_DIR.TrimEnd('/')
+        $dirs = New-Object System.Collections.Generic.List[string]
+        $puts = @()
+        foreach ($f in ($env:FILES -split "`n")) {
+          $f = $f.Trim()
+          if ($f) {
+            $full = (Resolve-Path -LiteralPath $f).Path
+            if (-not $full.StartsWith($ws)) { Write-Error "$f workspace disinda"; exit 1 }
+            $rel = $full.Substring($ws.Length).TrimStart('\') -replace '\\','/'
+            $remote = "$base/$rel"
+            $sub = $rel.Contains('/') ? $rel.Substring(0, $rel.LastIndexOf('/')) : ''
+            $cur = $base
+            if ($sub) {
+              foreach ($p in $sub.Split('/')) {
+                $cur = "$cur/$p"
+                if (-not $dirs.Contains($cur)) { $dirs.Add($cur) }
+              }
+            }
+            $puts += "put `"$full`" `"$remote`""
+          }
+        }
+        $script += "option batch continue"
+        foreach ($d in $dirs) { $script += "mkdir `"$d`"" }
+        $script += "option batch abort"
+        $script += $puts
+        $script += "exit"
+        $script | Set-Content -Path script.txt
+        & $winscp /script=script.txt
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Remove-Item script.txt
+    
+    - name: Upload with SFTP
+      if: runner.os != 'Windows'
+      shell: bash
+      env:
+        FILES: ${{ inputs.files }}
+        REMOTE_DIR: ${{ inputs.remote-dir }}
+        HOST: ${{ inputs.host }}
+        PORT: ${{ inputs.port }}
+        SFTP_USER: ${{ inputs.user }}
+        SFTP_PASSWORD: ${{ inputs.password }}
+        HOST_KEY: ${{ inputs.host-key-sha256 }}
+      run: |
+        while IFS= read -r f; do
+          [ -z "$f" ] && continue
+          rel="${f#./}"
+          echo "Uploading: $f -> $REMOTE_DIR/$rel"
+          curl -T "$f" \
+            "sftp://$HOST:$PORT/$REMOTE_DIR/$rel" \
+            --user "$SFTP_USER:$SFTP_PASSWORD" \
+            --hostpubsha256 "$HOST_KEY" \
+            --ftp-create-dirs \
+            --fail
+        done <<< "$FILES"
